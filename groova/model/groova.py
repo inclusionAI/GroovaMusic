@@ -1,5 +1,7 @@
 """Music generation from style, lyrics and an optional ABC score."""
 
+# Modified for checkpoint loading: skip redundant random parameter initialization.
+
 import json
 import math
 import warnings
@@ -19,6 +21,18 @@ from .flow_matching import ConditionalFlowMatching
 from .quantizer import ScalarQuantizationLayer
 from .qwen import Qwen25Adapter
 from .transformer import MiniCPM4Config
+
+
+class _SkipRandomInit(torch.overrides.TorchFunctionMode):
+    """Skip only random fills of parameters in this thread during construction."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func in (nn.init.kaiming_uniform_, nn.init.uniform_, nn.init.normal_):
+            tensor = args[0] if args else kwargs["tensor"]
+            if isinstance(tensor, nn.Parameter):
+                return tensor
+        return func(*args, **kwargs)
 
 
 def next_and_close(gen):
@@ -118,14 +132,16 @@ class GroovaModel(nn.Module):
 
         msvae = MsvaeDecoder(root / "msvae", device)
         # Load the two checkpoints independently so every model key is checked.
-        model = cls(config, tokenizer, msvae=None, special_token_ids=ids, device=device)
+        # Nonpersistent buffers (e.g. rotary frequencies) still need normal initialization.
+        with _SkipRandomInit():
+            model = cls(config, tokenizer, msvae=None, special_token_ids=ids, device=device)
         dtype = getattr(torch, config.dtype)
-        model.to(dtype)
         # Preserve the decoder's original rounding before float32 synthesis.
         msvae.to(dtype).to(torch.float32)
 
         state = load_file(path / "model.safetensors")
-        model.load_state_dict(state, strict=True)
+        model.load_state_dict(state, strict=True, assign=True)
+        model.to(dtype)
         del state
         model.msvae = msvae
         model.to(device).eval()
